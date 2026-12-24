@@ -12239,6 +12239,461 @@ static void test_wire_generate_connect_token( uint8_t * connect_token, uint64_t 
     check( netcode_generate_connect_token( 1, &server_address, &server_address, expire_seconds, TEST_TIMEOUT_SECONDS, client_id, TEST_PROTOCOL_ID, private_key, user_data, connect_token ) );
 }
 
+/*
+    A scripted handshake with one server through the send and receive overrides, with no socket.
+    Each scripted datagram is delivered once, from its own address, and every packet the server
+    sends is captured with the address it was sent to.
+*/
+
+#define TEST_SCRIPT_MAX_PACKETS 32
+
+struct test_script_t
+{
+    int num_packets;
+    int next_packet;
+    struct netcode_address_t from[TEST_SCRIPT_MAX_PACKETS];
+    int packet_bytes[TEST_SCRIPT_MAX_PACKETS];
+    uint8_t packet_data[TEST_SCRIPT_MAX_PACKETS][NETCODE_MAX_PACKET_BYTES];
+    int num_sent;
+    struct netcode_address_t sent_to[TEST_SCRIPT_MAX_PACKETS];
+    int sent_bytes[TEST_SCRIPT_MAX_PACKETS];
+    uint8_t sent_data[TEST_SCRIPT_MAX_PACKETS][NETCODE_MAX_PACKET_BYTES];
+};
+
+static struct test_script_t test_script;
+
+static void test_script_send_packet( void * context, struct netcode_address_t * to, NETCODE_CONST uint8_t * packet_data, int packet_bytes )
+{
+    (void) context;
+
+    if ( test_script.num_sent >= TEST_SCRIPT_MAX_PACKETS )
+        return;
+
+    check( packet_bytes <= NETCODE_MAX_PACKET_BYTES );
+
+    int index = test_script.num_sent++;
+    test_script.sent_to[index] = *to;
+    test_script.sent_bytes[index] = packet_bytes;
+    memcpy( test_script.sent_data[index], packet_data, packet_bytes );
+}
+
+static int test_script_receive_packet( void * context, struct netcode_address_t * from, uint8_t * packet_data, int max_packet_bytes )
+{
+    (void) context;
+
+    if ( test_script.next_packet >= test_script.num_packets )
+        return 0;
+
+    int index = test_script.next_packet++;
+
+    check( test_script.packet_bytes[index] <= max_packet_bytes );
+
+    *from = test_script.from[index];
+    memcpy( packet_data, test_script.packet_data[index], test_script.packet_bytes[index] );
+
+    return test_script.packet_bytes[index];
+}
+
+static void test_script_add_packet( struct netcode_address_t * from, void * packet, uint64_t sequence, uint8_t * key )
+{
+    check( test_script.num_packets < TEST_SCRIPT_MAX_PACKETS );
+
+    int index = test_script.num_packets++;
+    test_script.from[index] = *from;
+    test_script.packet_bytes[index] = netcode_write_packet( packet, test_script.packet_data[index], NETCODE_MAX_PACKET_BYTES, sequence, key, TEST_PROTOCOL_ID );
+
+    check( test_script.packet_bytes[index] > 0 );
+}
+
+static void test_script_add_connection_request( struct netcode_address_t * from, struct netcode_connect_token_t * connect_token, uint8_t * client_salt )
+{
+    struct netcode_connection_request_packet_t packet;
+    packet.packet_type = NETCODE_CONNECTION_REQUEST_PACKET;
+    memcpy( packet.version_info, NETCODE_VERSION_INFO, NETCODE_VERSION_INFO_BYTES );
+    packet.protocol_id = connect_token->protocol_id;
+    packet.connect_token_expire_timestamp = connect_token->expire_timestamp;
+    memcpy( packet.connect_token_nonce, connect_token->nonce, NETCODE_CONNECT_TOKEN_NONCE_BYTES );
+    memcpy( packet.connect_token_data, connect_token->private_data, NETCODE_CONNECT_TOKEN_PRIVATE_BYTES );
+    memcpy( packet.client_salt, client_salt, NETCODE_CONNECT_SALT_BYTES );
+
+    test_script_add_packet( from, &packet, 0, connect_token->client_to_server_key );
+}
+
+static void test_script_add_connection_response( struct netcode_address_t * from,
+                                                 uint64_t sequence,
+                                                 uint8_t * client_to_server_key,
+                                                 struct netcode_connection_challenge_packet_t * challenge )
+{
+    struct netcode_connection_response_packet_t packet;
+    packet.packet_type = NETCODE_CONNECTION_RESPONSE_PACKET;
+    packet.challenge_token_sequence = challenge->challenge_token_sequence;
+    memcpy( packet.challenge_token_data, challenge->challenge_token_data, NETCODE_CHALLENGE_TOKEN_BYTES );
+
+    test_script_add_packet( from, &packet, sequence, client_to_server_key );
+}
+
+// reads the last challenge the server sent to an address, as the client at that address would,
+// and derives the key that client answers it with
+
+static int test_script_read_challenge( struct netcode_address_t * to,
+                                       struct netcode_connect_token_t * connect_token,
+                                       uint8_t * client_salt,
+                                       struct netcode_connection_challenge_packet_t * challenge,
+                                       uint8_t * write_packet_key )
+{
+    uint8_t allowed_packets[NETCODE_CONNECTION_NUM_PACKETS];
+    memset( allowed_packets, 0, sizeof( allowed_packets ) );
+    allowed_packets[NETCODE_CONNECTION_CHALLENGE_PACKET] = 1;
+
+    int found = 0;
+
+    int i;
+    for ( i = 0; i < test_script.num_sent; i++ )
+    {
+        if ( !netcode_address_equal( &test_script.sent_to[i], to ) )
+            continue;
+
+        uint8_t packet_data[NETCODE_MAX_PACKET_BYTES];
+        memcpy( packet_data, test_script.sent_data[i], test_script.sent_bytes[i] );
+
+        if ( ( packet_data[0] & 0xF ) != NETCODE_CONNECTION_CHALLENGE_PACKET )
+            continue;
+
+        uint8_t read_packet_key[NETCODE_KEY_BYTES];
+        netcode_derive_packet_key( read_packet_key, connect_token->server_to_client_key, client_salt, packet_data + 1 + ( packet_data[0] >> 4 ) );
+
+        uint64_t sequence;
+        struct netcode_connection_challenge_packet_t * packet = (struct netcode_connection_challenge_packet_t*)
+            netcode_read_packet( packet_data, test_script.sent_bytes[i], &sequence, read_packet_key, TEST_PROTOCOL_ID, netcode_current_timestamp(), 0, NULL, allowed_packets, NULL, NULL, NULL );
+
+        if ( !packet )
+            continue;
+
+        *challenge = *packet;
+        netcode_derive_packet_key( write_packet_key, connect_token->client_to_server_key, client_salt, packet->server_nonce );
+        found = 1;
+
+        free( packet );
+    }
+
+    return found;
+}
+
+static void test_script_generate_connect_token( struct netcode_connect_token_t * connect_token, uint64_t client_id, uint8_t * user_data )
+{
+    NETCODE_CONST char * server_address = "[::1]:40000";
+
+    uint8_t connect_token_data[NETCODE_CONNECT_TOKEN_BYTES];
+
+    check( netcode_generate_connect_token( 1, &server_address, &server_address, TEST_CONNECT_TOKEN_EXPIRY, TEST_TIMEOUT_SECONDS, client_id, TEST_PROTOCOL_ID, private_key, user_data, connect_token_data ) );
+
+    check( netcode_read_connect_token( connect_token_data, NETCODE_CONNECT_TOKEN_BYTES, connect_token ) == NETCODE_OK );
+}
+
+static int test_script_find_client_by_id( struct netcode_server_t * server, uint64_t client_id )
+{
+    int i;
+    for ( i = 0; i < netcode_server_max_clients( server ); i++ )
+    {
+        if ( netcode_server_client_connected( server, i ) && netcode_server_client_id( server, i ) == client_id )
+            return i;
+    }
+    return -1;
+}
+
+void test_connection_response_takes_only_its_own_challenge()
+{
+    memset( &test_script, 0, sizeof( test_script ) );
+
+    struct netcode_server_config_t server_config;
+    netcode_default_server_config( &server_config );
+    server_config.protocol_id = TEST_PROTOCOL_ID;
+    server_config.override_send_and_receive = 1;
+    server_config.send_packet_override = test_script_send_packet;
+    server_config.receive_packet_override = test_script_receive_packet;
+    memcpy( &server_config.private_key, private_key, NETCODE_KEY_BYTES );
+
+    struct netcode_server_t * server = netcode_server_create( "[::1]:40000", &server_config, 0.0 );
+
+    check( server );
+
+    test_server_start( server, 4 );
+
+    struct netcode_address_t address_x;
+    struct netcode_address_t address_y;
+    check( netcode_parse_address( "[::1]:50000", &address_x ) == NETCODE_OK );
+    check( netcode_parse_address( "[::1]:50001", &address_y ) == NETCODE_OK );
+
+    uint8_t user_data_a[NETCODE_USER_DATA_BYTES];
+    uint8_t user_data_b[NETCODE_USER_DATA_BYTES];
+    uint8_t user_data_c[NETCODE_USER_DATA_BYTES];
+    memset( user_data_a, 0xAA, NETCODE_USER_DATA_BYTES );
+    memset( user_data_b, 0xBB, NETCODE_USER_DATA_BYTES );
+    memset( user_data_c, 0xCC, NETCODE_USER_DATA_BYTES );
+
+    struct netcode_connect_token_t connect_token_a;
+    struct netcode_connect_token_t connect_token_b;
+    struct netcode_connect_token_t connect_token_c;
+    test_script_generate_connect_token( &connect_token_a, 0x1111, user_data_a );
+    test_script_generate_connect_token( &connect_token_b, 0x2222, user_data_b );
+    test_script_generate_connect_token( &connect_token_c, 0x3333, user_data_c );
+
+    uint8_t client_salt_a[NETCODE_CONNECT_SALT_BYTES];
+    uint8_t client_salt_b[NETCODE_CONNECT_SALT_BYTES];
+    uint8_t client_salt_c[NETCODE_CONNECT_SALT_BYTES];
+    memset( client_salt_a, 0x0A, NETCODE_CONNECT_SALT_BYTES );
+    memset( client_salt_b, 0x0B, NETCODE_CONNECT_SALT_BYTES );
+    memset( client_salt_c, 0x0C, NETCODE_CONNECT_SALT_BYTES );
+
+    uint8_t write_key_a[NETCODE_KEY_BYTES];
+    uint8_t write_key_b[NETCODE_KEY_BYTES];
+    uint8_t write_key_c[NETCODE_KEY_BYTES];
+
+    double time = 0.0;
+
+    // X presents token A and is sent a challenge minted for A
+
+    struct netcode_connection_challenge_packet_t challenge_a;
+    test_script_add_connection_request( &address_x, &connect_token_a, client_salt_a );
+    netcode_server_update( server, time );
+    check( test_script_read_challenge( &address_x, &connect_token_a, client_salt_a, &challenge_a, write_key_a ) );
+    time += 0.1;
+
+    // Y presents token B and is sent a challenge minted for B
+
+    struct netcode_connection_challenge_packet_t challenge_b;
+    test_script_add_connection_request( &address_y, &connect_token_b, client_salt_b );
+    netcode_server_update( server, time );
+    check( test_script_read_challenge( &address_y, &connect_token_b, client_salt_b, &challenge_b, write_key_b ) );
+    check( challenge_b.challenge_token_sequence != challenge_a.challenge_token_sequence );
+    time += 0.1;
+
+    // Y answers under B's keys with A's challenge. it is not admitted, as A or as anyone
+
+    test_script_add_connection_response( &address_y, 1, write_key_b, &challenge_a );
+    netcode_server_update( server, time );
+    check( test_script_find_client_by_id( server, 0x1111 ) == -1 );
+    check( netcode_server_num_connected_clients( server ) == 0 );
+    time += 0.1;
+
+    // Y's own challenge still admits it, as B with B's user data
+
+    test_script_add_connection_response( &address_y, 2, write_key_b, &challenge_b );
+    netcode_server_update( server, time );
+    check( netcode_server_num_connected_clients( server ) == 1 );
+    int client_index_b = test_script_find_client_by_id( server, 0x2222 );
+    check( client_index_b != -1 );
+    check( memcmp( netcode_server_client_user_data( server, client_index_b ), user_data_b, NETCODE_USER_DATA_BYTES ) == 0 );
+    time += 0.1;
+
+    // X moves on to token C, twice, so two challenges for C are in flight. its mapping now holds C,
+    // and A's challenge answered under C's keys is not admitted
+
+    struct netcode_connection_challenge_packet_t challenge_c_first;
+    test_script_add_connection_request( &address_x, &connect_token_c, client_salt_c );
+    netcode_server_update( server, time );
+    check( test_script_read_challenge( &address_x, &connect_token_c, client_salt_c, &challenge_c_first, write_key_c ) );
+    time += 0.1;
+
+    struct netcode_connection_challenge_packet_t challenge_c_second;
+    test_script_add_connection_request( &address_x, &connect_token_c, client_salt_c );
+    netcode_server_update( server, time );
+    check( test_script_read_challenge( &address_x, &connect_token_c, client_salt_c, &challenge_c_second, write_key_c ) );
+    check( challenge_c_second.challenge_token_sequence != challenge_c_first.challenge_token_sequence );
+    time += 0.1;
+
+    test_script_add_connection_response( &address_x, 1, write_key_c, &challenge_a );
+    netcode_server_update( server, time );
+    check( test_script_find_client_by_id( server, 0x1111 ) == -1 );
+    check( netcode_server_num_connected_clients( server ) == 1 );
+    time += 0.1;
+
+    // the first of C's challenges still admits X, as C with C's user data
+
+    test_script_add_connection_response( &address_x, 2, write_key_c, &challenge_c_first );
+    netcode_server_update( server, time );
+    check( netcode_server_num_connected_clients( server ) == 2 );
+    int client_index_c = test_script_find_client_by_id( server, 0x3333 );
+    check( client_index_c != -1 );
+    check( memcmp( netcode_server_client_user_data( server, client_index_c ), user_data_c, NETCODE_USER_DATA_BYTES ) == 0 );
+
+    netcode_server_destroy( server );
+}
+
+#define TEST_RECEIVE_DRAIN_MAX_ENTRIES ( NETCODE_SERVER_MAX_RECEIVE_PACKETS + 16 )
+
+struct test_receive_drain_t
+{
+    int num_entries;
+    int num_calls;
+    int entries[TEST_RECEIVE_DRAIN_MAX_ENTRIES];
+};
+
+static struct test_receive_drain_t test_receive_drain;
+
+static void test_receive_drain_reset()
+{
+    memset( &test_receive_drain, 0, sizeof( test_receive_drain ) );
+}
+
+static void test_receive_drain_add( int packet_bytes, int count )
+{
+    int i;
+    for ( i = 0; i < count; i++ )
+    {
+        check( test_receive_drain.num_entries < TEST_RECEIVE_DRAIN_MAX_ENTRIES );
+        test_receive_drain.entries[test_receive_drain.num_entries++] = packet_bytes;
+    }
+}
+
+static int test_receive_drain_receive_packet( void * context, struct netcode_address_t * from, uint8_t * packet_data, int max_packet_bytes )
+{
+    (void) context;
+
+    int index = test_receive_drain.num_calls++;
+
+    if ( index >= test_receive_drain.num_entries )
+        return 0;
+
+    int packet_bytes = test_receive_drain.entries[index];
+
+    check( packet_bytes <= max_packet_bytes );
+
+    // junk: no packet type has prefix 0xFF, so these bytes never read as a packet
+
+    memset( packet_data, 0xFF, packet_bytes );
+
+    check( netcode_parse_address( "[::1]:50000", from ) == NETCODE_OK );
+
+    return packet_bytes;
+}
+
+static struct netcode_server_t * test_receive_drain_create_server()
+{
+    struct netcode_server_config_t server_config;
+    netcode_default_server_config( &server_config );
+    server_config.protocol_id = TEST_PROTOCOL_ID;
+    server_config.override_send_and_receive = 1;
+    server_config.send_packet_override = test_override_send_packet;
+    server_config.receive_packet_override = test_receive_drain_receive_packet;
+    memcpy( &server_config.private_key, private_key, NETCODE_KEY_BYTES );
+
+    struct netcode_server_t * server = netcode_server_create( "[::1]:40000", &server_config, 0.0 );
+
+    check( server );
+
+    netcode_server_start( server, 1 );
+
+    return server;
+}
+
+static struct netcode_client_t * test_receive_drain_create_client()
+{
+    struct netcode_client_config_t client_config;
+    netcode_default_client_config( &client_config );
+    client_config.override_send_and_receive = 1;
+    client_config.send_packet_override = test_override_send_packet;
+    client_config.receive_packet_override = test_receive_drain_receive_packet;
+
+    struct netcode_client_t * client = netcode_client_create( "[::1]:50000", &client_config, 0.0 );
+
+    check( client );
+
+    return client;
+}
+
+void test_receive_drain_stops_at_cap()
+{
+    // one server update reads at most NETCODE_SERVER_MAX_RECEIVE_PACKETS datagrams, however many are queued
+
+    {
+        test_receive_drain_reset();
+        test_receive_drain_add( 100, NETCODE_SERVER_MAX_RECEIVE_PACKETS + 10 );
+
+        struct netcode_server_t * server = test_receive_drain_create_server();
+
+        netcode_server_update( server, 0.0 );
+
+        check( test_receive_drain.num_calls == NETCODE_SERVER_MAX_RECEIVE_PACKETS );
+
+        // the next update reads the rest, then finds the socket drained
+
+        netcode_server_update( server, 0.1 );
+
+        check( test_receive_drain.num_calls == NETCODE_SERVER_MAX_RECEIVE_PACKETS + 10 + 1 );
+
+        netcode_server_destroy( server );
+    }
+
+    // and one client update reads at most NETCODE_CLIENT_MAX_RECEIVE_PACKETS
+
+    {
+        test_receive_drain_reset();
+        test_receive_drain_add( 100, NETCODE_CLIENT_MAX_RECEIVE_PACKETS + 10 );
+
+        struct netcode_client_t * client = test_receive_drain_create_client();
+
+        netcode_client_update( client, 0.0 );
+
+        check( test_receive_drain.num_calls == NETCODE_CLIENT_MAX_RECEIVE_PACKETS );
+
+        netcode_client_update( client, 0.1 );
+
+        check( test_receive_drain.num_calls == NETCODE_CLIENT_MAX_RECEIVE_PACKETS + 10 + 1 );
+
+        netcode_client_destroy( client );
+    }
+}
+
+// an empty datagram counts too: a socket full of them is read over several updates
+
+void test_receive_drain_counts_empty_datagrams()
+{
+    struct netcode_client_config_t client_config;
+    netcode_default_client_config( &client_config );
+
+    struct netcode_client_t * client = netcode_client_create( "127.0.0.1:0", &client_config, 0.0 );
+    struct netcode_client_t * sender = netcode_client_create( "127.0.0.1:0", &client_config, 0.0 );
+
+    check( client );
+    check( sender );
+
+    struct netcode_address_t address = client->socket_holder.ipv4.address;
+    client->server_address = address;
+
+    struct sockaddr_storage sockaddr_to;
+    socklen_t sockaddr_to_length = netcode_address_to_sockaddr( &address, &sockaddr_to );
+
+    int i;
+    for ( i = 0; i < NETCODE_CLIENT_MAX_RECEIVE_PACKETS + 50; i++ )
+    {
+        (void) sendto( sender->socket_holder.ipv4.handle, "", 0, 0, (struct sockaddr*) &sockaddr_to, sockaddr_to_length );
+    }
+
+    uint8_t payload = 0xFF;
+    (void) sendto( sender->socket_holder.ipv4.handle, (NETCODE_CONST char*) &payload, 1, 0, (struct sockaddr*) &sockaddr_to, sockaddr_to_length );
+
+    netcode_sleep( 0.1 );
+
+    netcode_client_receive_packets( client );
+
+    // the byte sent last is still in the socket after one update
+
+    int packet_bytes = 0;
+    int attempts;
+    for ( attempts = 0; attempts < NETCODE_CLIENT_MAX_RECEIVE_PACKETS && packet_bytes <= 0; attempts++ )
+    {
+        struct netcode_address_t from;
+        uint8_t packet_data[NETCODE_MAX_PACKET_BYTES];
+        packet_bytes = netcode_socket_receive_packet( &client->socket_holder.ipv4, &from, packet_data, NETCODE_MAX_PACKET_BYTES );
+    }
+
+    check( packet_bytes == 1 );
+
+    netcode_client_destroy( sender );
+    netcode_client_destroy( client );
+}
+
 void test_client_server_connection_request_retransmission()
 {
     // the first three packets the server sends are dropped, so the client retransmits its
@@ -13670,6 +14125,7 @@ void netcode_test_functional()
     RUN_TEST_UDP( test_client_server_ipv6_socket_connect );
     RUN_TEST_UDP( test_client_server_dual_socket_connect );
     RUN_TEST_UDP( test_server_update_drains_empty_datagrams );
+    RUN_TEST_UDP( test_receive_drain_counts_empty_datagrams );
 #if NETCODE_PACKET_TAGGING
     RUN_TEST_UDP( test_packet_tagging );
 #endif // #if NETCODE_PACKET_TAGGING
@@ -13748,6 +14204,8 @@ void netcode_test()
         RUN_TEST( test_connect_token_entries );
         RUN_TEST( test_reclaimed_connect_token_is_not_consumed );
         RUN_TEST( test_connection_request_mapping_expires_with_connect_token );
+        RUN_TEST( test_connection_response_takes_only_its_own_challenge );
+        RUN_TEST( test_receive_drain_stops_at_cap );
         RUN_TEST( test_client_server_connection_request_retransmission );
         RUN_TEST( test_client_server_replay_across_sessions );
         RUN_TEST( test_client_reconnect_with_used_connect_token );
