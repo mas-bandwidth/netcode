@@ -18,7 +18,7 @@ struct request_pkt_t {
 int netcode_write_packet( void*, uint8_t*, int, uint64_t, uint8_t*, uint64_t );
 struct netcode_challenge_token_t;
 void netcode_write_challenge_token( struct netcode_challenge_token_t *, uint8_t *, int );
-int netcode_encrypt_challenge_token( uint8_t *, int, uint64_t, uint8_t * );
+int netcode_encrypt_challenge_token( uint8_t *, int, uint64_t, NETCODE_CONST uint8_t *, uint8_t * );
 struct netcode_connect_token_private_t {
     uint64_t client_id;
     int timeout_seconds;
@@ -113,7 +113,7 @@ int main(void){
         fill_pattern( ct.user_data, 256, 9, 17 );
         uint8_t cbuf[300];
         netcode_write_challenge_token( (struct netcode_challenge_token_t*) &ct, cbuf, sizeof(cbuf) );
-        if ( netcode_encrypt_challenge_token( cbuf, sizeof(cbuf), challenge_sequence, challenge_key ) != NETCODE_OK ) {
+        if ( netcode_encrypt_challenge_token( cbuf, sizeof(cbuf), challenge_sequence, priv_buf + 1024 - 16, challenge_key ) != NETCODE_OK ) {
             fprintf( stderr, "challenge_enc failed\n" ); return 1;
         }
         dump( "CHALLENGE_ENC", cbuf, 300 );

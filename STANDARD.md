@@ -144,7 +144,7 @@ Prior to encryption, challenge tokens have the following structure:
     [user data] (256 bytes)
     <zero pad to 300 bytes>
 
-Encryption of the challenge token data is performed with the libsodium AEAD primitive *crypto_aead_chacha20poly1305_ietf_encrypt* with no associated data, a random key generated when the dedicated server starts, and a sequence number that starts at zero and increases with each challenge token generated. The 96 bit nonce is constructed from the sequence number as 12 bytes, with four zero bytes followed by the sequence number written as a 64 bit little-endian value:
+Encryption of the challenge token data is performed with the libsodium AEAD primitive *crypto_aead_chacha20poly1305_ietf_encrypt* with the 16-byte hmac of the private connect token the challenge token was generated for as the associated data, a random key generated when the dedicated server starts, and a sequence number that starts at zero and increases with each challenge token generated. The 96 bit nonce is constructed from the sequence number as 12 bytes, with four zero bytes followed by the sequence number written as a 64 bit little-endian value:
 
     [zero] (uint32)              // bytes 0..3, always zero
     [sequence number] (uint64)   // bytes 4..11, little-endian
@@ -550,7 +550,7 @@ The _connection response packet_ contains the following data:
 
 The server takes these steps, in this exact order, when processing a _connection response packet_:
 
-* If the _encrypted challenge token data_ fails to decrypt, ignore the packet.
+* If the _encrypted challenge token data_ fails to decrypt with the private connect token hmac of the encryption mapping the packet was received on as the associated data, ignore the packet. A connection response must belong to the connect token it was sent for.
 
 * If a client from the packet source address and port is already connected, ignore the packet.
 

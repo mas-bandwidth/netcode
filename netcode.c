@@ -47,7 +47,7 @@
 #define NETCODE_MAX_PAYLOAD_BYTES 1200
 #define NETCODE_PACKET_QUEUE_SIZE 256
 #define NETCODE_REPLAY_PROTECTION_BUFFER_SIZE 256
-#define NETCODE_CLIENT_MAX_RECEIVE_PACKETS 64
+#define NETCODE_CLIENT_MAX_RECEIVE_PACKETS NETCODE_PACKET_QUEUE_SIZE
 #define NETCODE_SERVER_MAX_RECEIVE_PACKETS ( 64 * NETCODE_MAX_CLIENTS )
 #define NETCODE_CLIENT_SOCKET_SNDBUF_SIZE ( 4 * 1024 * 1024 )
 #define NETCODE_CLIENT_SOCKET_RCVBUF_SIZE ( 4 * 1024 * 1024 )
@@ -929,6 +929,12 @@ void netcode_socket_send_packet( struct netcode_socket_t * socket, struct netcod
     (void) result;
 }
 
+/*
+    Receives one datagram. Returns its size in bytes, zero when there is nothing more to receive, and
+    -1 for a datagram to skip (empty, or too large on Windows). The caller counts a skipped datagram
+    against its limit for the update and carries on with the next one.
+*/
+
 int netcode_socket_receive_packet( struct netcode_socket_t * socket, struct netcode_address_t * from, void * packet_data, int max_packet_size )
 {
     netcode_assert( socket );
@@ -941,55 +947,52 @@ int netcode_socket_receive_packet( struct netcode_socket_t * socket, struct netc
     typedef int socklen_t;
 #endif // #if NETCODE_PLATFORM == NETCODE_PLATFORM_WINDOWS
     
-    while ( 1 )
-    {
-        struct sockaddr_storage sockaddr_from;
-        memset( &sockaddr_from, 0, sizeof(sockaddr_from) );
+    struct sockaddr_storage sockaddr_from;
+    memset( &sockaddr_from, 0, sizeof(sockaddr_from) );
 
-        socklen_t from_length = sizeof( sockaddr_from );
+    socklen_t from_length = sizeof( sockaddr_from );
 
-        int result = recvfrom( socket->handle, (char*) packet_data, max_packet_size, 0, (struct sockaddr*) &sockaddr_from, &from_length );
+    int result = recvfrom( socket->handle, (char*) packet_data, max_packet_size, 0, (struct sockaddr*) &sockaddr_from, &from_length );
 
 #if NETCODE_PLATFORM == NETCODE_PLATFORM_WINDOWS
-        if ( result == SOCKET_ERROR )
-        {
-            int error = WSAGetLastError();
+    if ( result == SOCKET_ERROR )
+    {
+        int error = WSAGetLastError();
 
-            if ( error == WSAEWOULDBLOCK )
-                return 0;
-
-            if ( error == WSAEMSGSIZE )
-                continue;
-
-            netcode_printf( NETCODE_LOG_LEVEL_ERROR, "error: recvfrom failed with error %d\n", error );
-
+        if ( error == WSAEWOULDBLOCK )
             return 0;
-        }
+
+        if ( error == WSAEMSGSIZE )
+            return -1;
+
+        netcode_printf( NETCODE_LOG_LEVEL_ERROR, "error: recvfrom failed with error %d\n", error );
+
+        return 0;
+    }
 #else // #if NETCODE_PLATFORM == NETCODE_PLATFORM_WINDOWS
-        if ( result < 0 )
-        {
-            if ( errno == EAGAIN || errno == EWOULDBLOCK )
-                return 0;
-
-            netcode_printf( NETCODE_LOG_LEVEL_ERROR, "error: recvfrom failed with error %d\n", errno );
-
+    if ( result < 0 )
+    {
+        if ( errno == EAGAIN || errno == EWOULDBLOCK )
             return 0;
-        }
+
+        netcode_printf( NETCODE_LOG_LEVEL_ERROR, "error: recvfrom failed with error %d\n", errno );
+
+        return 0;
+    }
 #endif // #if NETCODE_PLATFORM == NETCODE_PLATFORM_WINDOWS
 
-        if ( result == 0 )
-            continue;
+    if ( result == 0 )
+        return -1;
 
-        if ( netcode_sockaddr_to_address( &sockaddr_from, from ) != NETCODE_OK )
-        {
-            netcode_assert( 0 );
-            return 0;
-        }
-
-        netcode_assert( result > 0 );
-
-        return result;
+    if ( netcode_sockaddr_to_address( &sockaddr_from, from ) != NETCODE_OK )
+    {
+        netcode_assert( 0 );
+        return 0;
     }
+
+    netcode_assert( result > 0 );
+
+    return result;
 }
 
 // ----------------------------------------------------------------
@@ -1435,10 +1438,16 @@ void netcode_write_challenge_token( struct netcode_challenge_token_t * challenge
     netcode_assert( buffer - start <= NETCODE_CHALLENGE_TOKEN_BYTES - NETCODE_MAC_BYTES );
 }
 
-int netcode_encrypt_challenge_token( uint8_t * buffer, int buffer_length, uint64_t sequence, uint8_t * key )
+/*
+    A challenge token belongs to the connect token it was made for: the hmac of that connect token's
+    private data is its associated data, so it decrypts only with the same connect token.
+*/
+
+int netcode_encrypt_challenge_token( uint8_t * buffer, int buffer_length, uint64_t sequence, NETCODE_CONST uint8_t * connect_token_mac, uint8_t * key )
 {
     netcode_assert( buffer );
     netcode_assert( buffer_length >= NETCODE_CHALLENGE_TOKEN_BYTES );
+    netcode_assert( connect_token_mac );
     netcode_assert( key );
 
     (void) buffer_length;
@@ -1450,13 +1459,14 @@ int netcode_encrypt_challenge_token( uint8_t * buffer, int buffer_length, uint64
         netcode_write_uint64( &p, sequence );
     }
 
-    return netcode_encrypt_aead( buffer, NETCODE_CHALLENGE_TOKEN_BYTES - NETCODE_MAC_BYTES, NULL, 0, nonce, key );
+    return netcode_encrypt_aead( buffer, NETCODE_CHALLENGE_TOKEN_BYTES - NETCODE_MAC_BYTES, (uint8_t*) connect_token_mac, NETCODE_MAC_BYTES, nonce, key );
 }
 
-int netcode_decrypt_challenge_token( uint8_t * buffer, int buffer_length, uint64_t sequence, uint8_t * key )
+int netcode_decrypt_challenge_token( uint8_t * buffer, int buffer_length, uint64_t sequence, NETCODE_CONST uint8_t * connect_token_mac, uint8_t * key )
 {
     netcode_assert( buffer );
     netcode_assert( buffer_length >= NETCODE_CHALLENGE_TOKEN_BYTES );
+    netcode_assert( connect_token_mac );
     netcode_assert( key );
 
     (void) buffer_length;
@@ -1468,7 +1478,7 @@ int netcode_decrypt_challenge_token( uint8_t * buffer, int buffer_length, uint64
         netcode_write_uint64( &p, sequence );
     }
 
-    return netcode_decrypt_aead( buffer, NETCODE_CHALLENGE_TOKEN_BYTES, NULL, 0, nonce, key );
+    return netcode_decrypt_aead( buffer, NETCODE_CHALLENGE_TOKEN_BYTES, (uint8_t*) connect_token_mac, NETCODE_MAC_BYTES, nonce, key );
 }
 
 int netcode_read_challenge_token( uint8_t * buffer, int buffer_length, struct netcode_challenge_token_t * challenge_token )
@@ -3564,9 +3574,10 @@ void netcode_client_receive_packets( struct netcode_client_t * client )
 
     if ( !client->config.network_simulator )
     {
-        // process packets received from socket
+        // process packets received from socket, up to a limit for each update. the rest waits for the next one
 
-        while ( 1 )
+        int num_received;
+        for ( num_received = 0; num_received < NETCODE_CLIENT_MAX_RECEIVE_PACKETS; num_received++ )
         {
             struct netcode_address_t from;
             uint8_t packet_data[NETCODE_MAX_PACKET_BYTES];
@@ -3587,6 +3598,9 @@ void netcode_client_receive_packets( struct netcode_client_t * client )
 
             if ( packet_bytes == 0 )
                 break;
+
+            if ( packet_bytes < 0 )
+                continue;
 
             netcode_client_process_packet( client, &from, packet_data, packet_bytes );
         }
@@ -5115,6 +5129,7 @@ void netcode_server_process_connection_request_packet( struct netcode_server_t *
     if ( netcode_encrypt_challenge_token( challenge_packet.challenge_token_data, 
                                           NETCODE_CHALLENGE_TOKEN_BYTES, 
                                           server->challenge_sequence, 
+                                          connect_token_mac, 
                                           server->challenge_key ) != NETCODE_OK )
     {
         netcode_printf( NETCODE_LOG_LEVEL_DEBUG, "server ignored connection request. failed to encrypt challenge token\n" );
@@ -5224,9 +5239,20 @@ void netcode_server_process_connection_response_packet( struct netcode_server_t 
 {
     netcode_assert( server );
 
+    // the challenge must belong to the connect token this encryption mapping was added for
+
+    if ( netcode_encryption_manager_get_connect_token_entry_index( &server->encryption_manager, encryption_index ) < 0 )
+    {
+        netcode_printf( NETCODE_LOG_LEVEL_DEBUG, "server ignored connection response. no connect token for this encryption mapping\n" );
+        return;
+    }
+
+    uint8_t * connect_token_mac = server->encryption_manager.connect_token_mac + encryption_index * NETCODE_MAC_BYTES;
+
     if ( netcode_decrypt_challenge_token( packet->challenge_token_data, 
                                           NETCODE_CHALLENGE_TOKEN_BYTES, 
                                           packet->challenge_token_sequence, 
+                                          connect_token_mac, 
                                           server->challenge_key ) != NETCODE_OK )
     {
         netcode_printf( NETCODE_LOG_LEVEL_DEBUG, "server ignored connection response. failed to decrypt challenge token\n" );
@@ -5490,9 +5516,10 @@ void netcode_server_receive_packets( struct netcode_server_t * server )
 
     if ( !server->config.network_simulator )
     {
-        // process packets received from socket
+        // process packets received from socket, up to a limit for each update. the rest waits for the next one
 
-        while ( 1 )
+        int num_received;
+        for ( num_received = 0; num_received < NETCODE_SERVER_MAX_RECEIVE_PACKETS; num_received++ )
         {
             struct netcode_address_t from;
             memset( &from, 0, sizeof(from) );
@@ -5516,6 +5543,9 @@ void netcode_server_receive_packets( struct netcode_server_t * server )
 
             if ( packet_bytes == 0 )
                 break;
+
+            if ( packet_bytes < 0 )
+                continue;
 
             netcode_server_read_and_process_packet( server, &from, packet_data, packet_bytes, current_timestamp, allowed_packets );
         }
@@ -6427,9 +6457,9 @@ static void test_wire_kat_vectors()
         0x35,0xb2,0xa3,0x9e,0x49,0x61,0xcc,0xfd,0x4e,0x26,0xc6,0x19,0xaa,0x63,0x92,0x40,
         0x40,0x8f,0x3e,0x38,0xd7,0xea,0xd8,0x84,0x04,0xe6,0x9c,0x49,0xb1,0xe9,0x99,0x78,
         0xc6,0xf2,0xda,0xa8,0xd4,0x31,0xf3,0x5b,0x26,0xca,0xe7,0xc6,0xf5,0xa9,0x9c,0x64,
-        0x11,0x7c,0xb0,0x92,0xcc,0xac,0x74,0xc0,0xf3,0xbb,0xa7,0xe2,0xec,0x2c,0x1c,0x2c,
-        0x6f,0x0b,0xa3,0xf6,0x76,0x24,0xf9,0xd4,0x9d,0xd3,0x12,0x4c,0xfa,0xf7,0xae,0xf6,
-        0xfd,0x46,0xdf,0x8c,0xa9,
+        0x11,0x7c,0xb0,0x92,0xcc,0x93,0x1a,0xa6,0x49,0x39,0x8d,0x41,0x9a,0x72,0x4b,0x5f,
+        0xef,0x44,0x5d,0x56,0x51,0xcd,0x99,0xfe,0x97,0x6f,0x55,0xaa,0xbf,0xfe,0xff,0x1e,
+        0xaf,0x35,0x50,0x80,0xea,
     };
     static const uint8_t kat_connect_token_private[1024] = {
         0x9b,0xa9,0xab,0x36,0x41,0xa1,0x1f,0x10,0x02,0x39,0x1e,0x02,0xd1,0x09,0xd6,0xd5,
@@ -6515,8 +6545,8 @@ static void test_wire_kat_vectors()
         0x57,0x3a,0xec,0xdf,0xc9,0x7d,0x1b,0x06,0x01,0xc4,0xb6,0x02,0x2f,0x8f,0xa6,0x24,
         0x70,0x41,0x4a,0x92,0x63,0x01,0x08,0xa6,0x68,0xb2,0xbf,0x57,0x47,0x8d,0x6a,0x3a,
         0xe9,0xc6,0xbc,0xb0,0x87,0x08,0x16,0x9b,0x2e,0x02,0xba,0x68,0x1f,0xe6,0x2f,0x23,
-        0x58,0xa7,0xd8,0x3f,0xf2,0x67,0x03,0xd2,0xf5,0xd1,0x0f,0x6e,0x66,0x2c,0x66,0x8d,
-        0x54,0x1c,0x0c,0xcf,0xeb,0x94,0x99,0xb5,0x0f,0xa5,0x06,0x96,
+        0x58,0xa7,0xd8,0x3f,0xf2,0x67,0x03,0xd2,0xf5,0xd1,0x0f,0x6e,0x59,0x42,0x00,0x37,
+        0xd6,0x36,0xaf,0xb9,0xb5,0xc3,0xea,0x35,0x40,0x5b,0xa6,0xb1,
     };
 
     const uint64_t protocol_id = 0x1122334455667788ULL;
@@ -6667,6 +6697,10 @@ static void test_wire_kat_vectors()
 
     // 3. Encrypted challenge token known-answer vector (encrypt, decrypt, and tamper rejection)
     {
+        // the additional data is the hmac of the private connect token above
+
+        NETCODE_CONST uint8_t * connect_token_mac = kat_connect_token_private + sizeof( kat_connect_token_private ) - NETCODE_MAC_BYTES;
+
         struct netcode_challenge_token_t in_chal;
         memset( &in_chal, 0, sizeof( in_chal ) );
         in_chal.client_id = client_id;
@@ -6677,12 +6711,12 @@ static void test_wire_kat_vectors()
         netcode_write_challenge_token( &in_chal, chal_plain, sizeof( chal_plain ) );
         memcpy( chal_buf, chal_plain, sizeof( chal_buf ) );
 
-        check( netcode_encrypt_challenge_token( chal_buf, sizeof( chal_buf ), challenge_sequence, challenge_key ) == NETCODE_OK );
+        check( netcode_encrypt_challenge_token( chal_buf, sizeof( chal_buf ), challenge_sequence, connect_token_mac, challenge_key ) == NETCODE_OK );
         check( memcmp( chal_buf, kat_challenge_token, sizeof( kat_challenge_token ) ) == 0 );
 
         uint8_t chal_work[NETCODE_CHALLENGE_TOKEN_BYTES];
         memcpy( chal_work, kat_challenge_token, sizeof( chal_work ) );
-        check( netcode_decrypt_challenge_token( chal_work, sizeof( chal_work ), challenge_sequence, challenge_key ) == NETCODE_OK );
+        check( netcode_decrypt_challenge_token( chal_work, sizeof( chal_work ), challenge_sequence, connect_token_mac, challenge_key ) == NETCODE_OK );
         check( memcmp( chal_work, chal_plain, NETCODE_CHALLENGE_TOKEN_BYTES - NETCODE_MAC_BYTES ) == 0 );
 
         struct netcode_challenge_token_t out_chal;
@@ -6693,27 +6727,31 @@ static void test_wire_kat_vectors()
 
         // Nonce / sequence flip
         memcpy( chal_work, kat_challenge_token, sizeof( chal_work ) );
-        check( netcode_decrypt_challenge_token( chal_work, sizeof( chal_work ), challenge_sequence ^ 1ULL, challenge_key ) != NETCODE_OK );
+        check( netcode_decrypt_challenge_token( chal_work, sizeof( chal_work ), challenge_sequence ^ 1ULL, connect_token_mac, challenge_key ) != NETCODE_OK );
 
         // Ciphertext flip
         memcpy( chal_work, kat_challenge_token, sizeof( chal_work ) );
         chal_work[0] ^= 0x01;
-        check( netcode_decrypt_challenge_token( chal_work, sizeof( chal_work ), challenge_sequence, challenge_key ) != NETCODE_OK );
+        check( netcode_decrypt_challenge_token( chal_work, sizeof( chal_work ), challenge_sequence, connect_token_mac, challenge_key ) != NETCODE_OK );
 
         // MAC tag flip
         memcpy( chal_work, kat_challenge_token, sizeof( chal_work ) );
         chal_work[sizeof( chal_work ) - 1] ^= 0x01;
-        check( netcode_decrypt_challenge_token( chal_work, sizeof( chal_work ), challenge_sequence, challenge_key ) != NETCODE_OK );
+        check( netcode_decrypt_challenge_token( chal_work, sizeof( chal_work ), challenge_sequence, connect_token_mac, challenge_key ) != NETCODE_OK );
 
-        // Non-empty AD rejection (challenge token uses empty AD)
-        uint8_t non_empty_ad[1] = { 0x01 };
+        // another connect token's hmac, and no additional data at all
+        uint8_t other_connect_token_mac[NETCODE_MAC_BYTES];
+        memcpy( other_connect_token_mac, connect_token_mac, NETCODE_MAC_BYTES );
+        other_connect_token_mac[0] ^= 0x01;
+        memcpy( chal_work, kat_challenge_token, sizeof( chal_work ) );
+        check( netcode_decrypt_challenge_token( chal_work, sizeof( chal_work ), challenge_sequence, other_connect_token_mac, challenge_key ) != NETCODE_OK );
         uint8_t chal_nonce[12];
         memset( chal_nonce, 0, 4 );
         uint8_t * np = chal_nonce + 4;
         netcode_write_uint64( &np, challenge_sequence );
         unsigned long long dec_len = 0;
         memcpy( chal_work, kat_challenge_token, sizeof( chal_work ) );
-        check( crypto_aead_chacha20poly1305_ietf_decrypt( chal_work, &dec_len, NULL, chal_work, NETCODE_CHALLENGE_TOKEN_BYTES, non_empty_ad, sizeof( non_empty_ad ), chal_nonce, challenge_key ) != 0 );
+        check( crypto_aead_chacha20poly1305_ietf_decrypt( chal_work, &dec_len, NULL, chal_work, NETCODE_CHALLENGE_TOKEN_BYTES, NULL, 0, chal_nonce, challenge_key ) != 0 );
     }
 
     // 4. Encrypted connection denied and connection challenge packets with server_nonce header + 30-byte AAD
@@ -7446,7 +7484,18 @@ static void test_connect_token()
 
 static void test_challenge_token()
 {
-    // additional data is NULL, 0. CMakeLists.txt keeps sodium's UBSan exemption as alignment only, so this path guards #186.
+    // additional data NULL, 0 reaches the AEAD primitive. CMakeLists.txt keeps sodium's UBSan exemption as alignment only, so this path guards #186.
+
+    {
+        uint8_t message[32 + NETCODE_MAC_BYTES];
+        memset( message, 0x5A, sizeof( message ) );
+        uint8_t nonce[12];
+        memset( nonce, 0, sizeof( nonce ) );
+        uint8_t key[NETCODE_KEY_BYTES];
+        netcode_generate_key( key );
+        check( netcode_encrypt_aead( message, 32, NULL, 0, nonce, key ) == NETCODE_OK );
+        check( netcode_decrypt_aead( message, sizeof( message ), NULL, 0, nonce, key ) == NETCODE_OK );
+    }
 
     struct netcode_challenge_token_t input_token;
 
@@ -7465,11 +7514,24 @@ static void test_challenge_token()
     uint8_t key[NETCODE_KEY_BYTES]; 
     netcode_generate_key( key );    
 
-    check( netcode_encrypt_challenge_token( buffer, NETCODE_CHALLENGE_TOKEN_BYTES, sequence, key ) == NETCODE_OK );
+    uint8_t connect_token_mac[NETCODE_MAC_BYTES];
+    netcode_random_bytes( connect_token_mac, NETCODE_MAC_BYTES );
+
+    check( netcode_encrypt_challenge_token( buffer, NETCODE_CHALLENGE_TOKEN_BYTES, sequence, connect_token_mac, key ) == NETCODE_OK );
+
+    // it does not decrypt with another connect token
+
+    uint8_t other_buffer[NETCODE_CHALLENGE_TOKEN_BYTES];
+    memcpy( other_buffer, buffer, NETCODE_CHALLENGE_TOKEN_BYTES );
+    uint8_t other_connect_token_mac[NETCODE_MAC_BYTES];
+    memcpy( other_connect_token_mac, connect_token_mac, NETCODE_MAC_BYTES );
+    other_connect_token_mac[0] ^= 1;
+
+    check( netcode_decrypt_challenge_token( other_buffer, NETCODE_CHALLENGE_TOKEN_BYTES, sequence, other_connect_token_mac, key ) != NETCODE_OK );
 
     // decrypt the buffer
 
-    check( netcode_decrypt_challenge_token( buffer, NETCODE_CHALLENGE_TOKEN_BYTES, sequence, key ) == NETCODE_OK );
+    check( netcode_decrypt_challenge_token( buffer, NETCODE_CHALLENGE_TOKEN_BYTES, sequence, connect_token_mac, key ) == NETCODE_OK );
 
     // read the challenge token back in
 
